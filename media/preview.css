@@ -621,7 +621,6 @@ pre:has(code.language-mermaid) {
 .markdown-source-preview-insert-point {
   position: fixed;
   height: 12px;
-  margin-top: -6px;
   cursor: text;
   z-index: 20;
 }
@@ -631,7 +630,7 @@ pre:has(code.language-mermaid) {
   position: absolute;
   left: 0;
   right: 0;
-  top: 5px;
+  top: 6px;
   border-top: 1px solid var(--vscode-focusBorder);
 }
 

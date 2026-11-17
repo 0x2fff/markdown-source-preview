@@ -157,14 +157,22 @@ export class InsertEditorController {
     }
     const marker = this.ensureMarker();
     const rootRect = this.root.getBoundingClientRect();
+    const rootStyle = getComputedStyle(this.root);
+    const paddingLeft = parseFloat(rootStyle.paddingLeft) || 0;
+    const paddingRight = parseFloat(rootStyle.paddingRight) || 0;
+    const left = Math.round(rootRect.left + paddingLeft);
+    const width = Math.round(this.root.clientWidth - paddingLeft - paddingRight);
+    // Center the 12px marker on the gap; CSS must not add its own offset.
     const top = Math.round(rootRect.top + found.markerTop - this.root.scrollTop) - 6;
     const unchanged = this.markerAnchor?.afterBlockId === found.anchor.afterBlockId
       && this.markerAnchor?.beforeBlockId === found.anchor.beforeBlockId
-      && marker.style.top === `${top}px`;
+      && marker.style.top === `${top}px`
+      && marker.style.left === `${left}px`
+      && marker.style.width === `${width}px`;
     if (unchanged) return;
     this.markerAnchor = found.anchor;
-    marker.style.left = `${Math.round(rootRect.left)}px`;
-    marker.style.width = `${Math.round(rootRect.width)}px`;
+    marker.style.left = `${left}px`;
+    marker.style.width = `${width}px`;
     marker.style.top = `${top}px`;
     marker.hidden = false;
   }
