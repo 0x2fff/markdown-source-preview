@@ -10,10 +10,17 @@ import { handleTextareaShortcut } from './textareaShortcuts.js';
 import { isEditableBlockKind } from '../core/renderModel.js';
 import {
   CodeEditorHighlight,
-  isCodeHighlightKind,
   parseFenceLanguage,
 } from './codeEditorHighlight.js';
 import { attachDiagramView } from './diagramView.js';
+import { buildEditIsland } from './editIslandBuilder.js';
+import { startMermaidDraftPreview } from './mermaidDraftPreview.js';
+import {
+  applyBeginPoint,
+  applyTableBeginPoint,
+  describeTableClick,
+} from './tableCaretResolver.js';
+import type { TableBeginTarget } from './tableCaretResolver.js';
 import type {
   HostToWebview,
   WebviewToHost,
@@ -24,10 +31,8 @@ import type {
   ScrollPayload,
 } from '../core/renderModel.js';
 
-
 const _bootMs = performance.now();
 Instrumentation.emit('boot', _bootMs, { timeOrigin: performance.timeOrigin });
-
 
 // acquireVsCodeApi() is available inside the webview
 declare function acquireVsCodeApi(): {
@@ -47,14 +52,12 @@ function afterTwoFrames(callback: () => void): void {
   requestAnimationFrame(() => requestAnimationFrame(callback));
 }
 
-
 const root = document.getElementById('markdown-source-preview-root') as HTMLElement;
 
 const blockStore = new BlockStore(root);
 const renderQueue = new RenderQueue(blockStore);
 const highlightQueue = new HighlightQueue();
 const mermaidQueue = new MermaidQueue();
-
 
 let _currentGeneration = -1;
 let _programmaticScrollLine: number | undefined;
@@ -97,12 +100,6 @@ let _pendingBeginPoint: { x: number; y: number } | undefined;
 // For table blocks the rendered row/cell layout does not map linearly to
 // source lines (the separator line has no rendered row), so the click is
 // resolved to a source line + cell at click time instead.
-interface TableBeginTarget {
-  lineIndex: number;
-  cellIndex: number;
-  cellX: number;
-  rowX: number;
-}
 let _pendingBeginTable: TableBeginTarget | undefined;
 let _activeCodeHighlight: CodeEditorHighlight | undefined;
 
@@ -326,181 +323,6 @@ function setEditMode(mode: 'read' | 'edit' | 'readonly'): void {
   document.body.dataset.editMode = String(mode === 'edit');
 }
 
-let _measureCanvas: HTMLCanvasElement | undefined;
-
-function measureTextWidth(text: string, el: HTMLElement): number {
-  const cs = getComputedStyle(el);
-  _measureCanvas ??= document.createElement('canvas');
-  const ctx = _measureCanvas.getContext('2d');
-  if (!ctx) return 0;
-  ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-  return ctx.measureText(text).width;
-}
-
-/**
- * Resolves a source line inside the textarea, places the caret through
- * `placeCaret`, then centers the textarea on that line.
- */
-function positionTextareaAtLine(
-  textarea: HTMLTextAreaElement,
-  source: string,
-  requestedLine: number,
-  placeCaret: (line: string, lineStart: number) => void,
-): void {
-  const lines = source.split('\n');
-  const lineIndex = Math.min(lines.length - 1, Math.max(0, requestedLine));
-  let lineStart = 0;
-  for (let i = 0; i < lineIndex; i++) lineStart += lines[i].length + 1;
-  placeCaret(lines[lineIndex] ?? '', lineStart);
-  const cs = getComputedStyle(textarea);
-  const lineHeight = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.2 || 20;
-  textarea.scrollTop = Math.max(0, lineIndex * lineHeight - textarea.clientHeight / 2);
-}
-
-/**
- * Maps a click position (normalized block coordinates) to a textarea
- * caret position and scroll offset. Line/column are render approximations.
- */
-function applyBeginPoint(
-  textarea: HTMLTextAreaElement,
-  source: string,
-  point: { x: number; y: number },
-): void {
-  const lineCount = source.split('\n').length;
-  positionTextareaAtLine(
-    textarea,
-    source,
-    Math.floor(point.y * lineCount),
-    (line, lineStart) => {
-      // Approximate average glyph width from the first 400 chars of very long lines
-      const sample = line.slice(0, 400);
-      const sampleWidth = measureTextWidth(sample, textarea);
-      const charWidth = sampleWidth > 0 ? sampleWidth / Math.max(1, sample.length) : 0;
-      const column = charWidth > 0
-        ? Math.round((point.x * textarea.clientWidth) / charWidth)
-        : 0;
-      const caret = lineStart + Math.min(Math.max(column, 0), line.length);
-      textarea.setSelectionRange(caret, caret);
-    },
-  );
-}
-
-/**
- * Resolves a click inside a rendered table to a source line and cell.
- * Rendered rows map to source lines as: thead row -> line 0 (header),
- * tbody row i -> line i + 2 (line 1 is the separator, which has no row).
- */
-function describeTableClick(
-  block: HTMLElement,
-  event: MouseEvent,
-): TableBeginTarget | undefined {
-  const table = block.querySelector('table');
-  if (!table) return undefined;
-  const rows = Array.from(table.querySelectorAll('tr'));
-  if (rows.length === 0) return undefined;
-
-  let row = event.target instanceof Element
-    ? event.target.closest('tr')
-    : null;
-  if (!row || !table.contains(row)) {
-    row = rows.find(r => {
-      const rect = r.getBoundingClientRect();
-      return event.clientY >= rect.top && event.clientY < rect.bottom;
-    }) ?? null;
-  }
-  if (!row) return undefined;
-
-  const rowIndex = rows.indexOf(row);
-  const headerRows = table.querySelector('thead')?.querySelectorAll('tr').length ?? 0;
-  const inHeader = rowIndex < headerRows;
-  const lineIndex = inHeader ? 0 : rowIndex - headerRows + 2;
-
-  const cell = event.target instanceof Element
-    ? event.target.closest('td,th')
-    : null;
-  const validCell = cell && row.contains(cell) ? cell : null;
-  const cellIndex = validCell
-    ? Array.from(row.children).indexOf(validCell)
-    : -1;
-
-  const rowRect = row.getBoundingClientRect();
-  const rowX = rowRect.width > 0
-    ? Math.min(1, Math.max(0, (event.clientX - rowRect.left) / rowRect.width))
-    : 0.5;
-
-  let cellX = rowX;
-  if (validCell) {
-    const cellRect = validCell.getBoundingClientRect();
-    // Exclude cell padding so the fraction maps onto the text area.
-    const cs = getComputedStyle(validCell);
-    const padLeft = parseFloat(cs.paddingLeft) || 0;
-    const padRight = parseFloat(cs.paddingRight) || 0;
-    const innerWidth = cellRect.width - padLeft - padRight;
-    if (innerWidth > 0) {
-      cellX = Math.min(1, Math.max(0, (event.clientX - cellRect.left - padLeft) / innerWidth));
-    } else if (cellRect.width > 0) {
-      cellX = Math.min(1, Math.max(0, (event.clientX - cellRect.left) / cellRect.width));
-    }
-  }
-
-  return { lineIndex, cellIndex, cellX, rowX };
-}
-
-/**
- * Content ranges (between unescaped `|` delimiters) of a table source line.
- * Handles the canonical `| a | b |` form; lines without a leading pipe
- * fall back to proportional placement.
- */
-function tableLineCellRanges(line: string): { start: number; end: number }[] {
-  const pipes: number[] = [];
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] === '|' && line[i - 1] !== '\\') pipes.push(i);
-  }
-  if (pipes.length < 2) return [];
-  const leadingPipe = /^\s*\|/.test(line);
-  if (!leadingPipe) return [];
-  const ranges: { start: number; end: number }[] = [];
-  for (let i = 0; i + 1 < pipes.length; i++) {
-    ranges.push({ start: pipes[i] + 1, end: pipes[i + 1] });
-  }
-  return ranges;
-}
-
-/** Caret column inside a table source line for a clicked cell. */
-function tableCellCaretColumn(
-  line: string,
-  cellIndex: number,
-  cellX: number,
-  rowX: number,
-): number {
-  const ranges = tableLineCellRanges(line);
-  if (cellIndex >= 0 && cellIndex < ranges.length) {
-    const { start, end } = ranges[cellIndex];
-    // Trim surrounding padding spaces so the fraction maps to content.
-    let s = start;
-    let e = end;
-    while (s < e && /\s/.test(line[s])) s++;
-    while (e > s && /\s/.test(line[e - 1])) e--;
-    if (e <= s) return s;
-    return Math.min(e, s + Math.round(cellX * (e - s)));
-  }
-  return Math.min(line.length, Math.round(rowX * line.length));
-}
-
-/** Applies a table click target to caret position and scroll. */
-function applyTableBeginPoint(
-  textarea: HTMLTextAreaElement,
-  source: string,
-  target: TableBeginTarget,
-): void {
-  positionTextareaAtLine(textarea, source, target.lineIndex, (line, lineStart) => {
-    const caret = lineStart + tableCellCaretColumn(
-      line, target.cellIndex, target.cellX, target.rowX,
-    );
-    textarea.setSelectionRange(caret, caret);
-  });
-}
-
 function beginBlockEditor(blockId: string, source: string): void {
   if (_editMode !== 'edit' || _activeBlockEditor) {
     return;
@@ -528,67 +350,21 @@ function beginBlockEditor(blockId: string, source: string): void {
   element.style.maxHeight = `${lockedHeight}px`;
   element.dataset.editLockedHeight = String(lockedHeight);
 
-  const island = document.createElement('div');
-  island.className = 'markdown-source-preview-block-editor';
-
-  const textarea = document.createElement('textarea');
-  textarea.className = 'markdown-source-preview-block-editor__input';
-  textarea.setAttribute('aria-label', 'Markdown block source');
-  textarea.spellcheck = false;
-  textarea.value = source;
-
-  const error = document.createElement('div');
-  error.className = 'markdown-source-preview-block-editor__error';
-  error.setAttribute('aria-live', 'polite');
-  error.hidden = true;
-
-  // For fence/code_block the textarea text is transparent and overlaid
-  // on a background highlight.js layer; caret/IME/undo stay native.
   const blockKind = element.dataset.kind ?? '';
-  let codeEditorWrap: HTMLElement | undefined;
-  let codePre: HTMLElement | undefined;
-  let mermaidPreview: { canvas: HTMLElement; status: HTMLElement } | undefined;
-  if (isCodeHighlightKind(blockKind)) {
-    codeEditorWrap = document.createElement('div');
-    codeEditorWrap.className = 'markdown-source-preview-code-editor';
-    codePre = document.createElement('pre');
-    codePre.className = 'markdown-source-preview-code-editor__highlight';
-    codePre.setAttribute('aria-hidden', 'true');
-    const codeEl = document.createElement('code');
-    codePre.append(codeEl);
-    codeEditorWrap.append(codePre, textarea);
-    island.append(codeEditorWrap, error);
-    textarea.classList.add('markdown-source-preview-code-editor__input');
+  const {
+    island,
+    textarea,
+    codeEditorWrap,
+    codePre,
+    codeEl,
+    mermaidPreview,
+  } = buildEditIsland(blockKind, source);
+  if (codeEl && codePre) {
     _activeCodeHighlight = new CodeEditorHighlight(
       codeEl,
       codePre,
       blockKind === 'fence' ? parseFenceLanguage(source) : undefined,
     );
-  } else if (blockKind === 'mermaid') {
-    // Split editor: rendered preview beside the source textarea. The two
-    // panes scroll independently; errors go to the status strip, never
-    // overlaid on the SVG.
-    island.classList.add('markdown-source-preview-mermaid-editor');
-    const previewPane = document.createElement('div');
-    previewPane.className = 'markdown-source-preview-mermaid-editor__preview';
-    const canvas = document.createElement('div');
-    canvas.className = 'markdown-source-preview-mermaid-editor__canvas';
-    previewPane.append(canvas);
-
-    const sourcePane = document.createElement('div');
-    sourcePane.className = 'markdown-source-preview-mermaid-editor__source';
-    textarea.classList.add('markdown-source-preview-mermaid-editor__input');
-    sourcePane.append(textarea);
-
-    const status = document.createElement('div');
-    status.className = 'markdown-source-preview-mermaid-editor__status markdown-source-preview-block-editor__error';
-    status.setAttribute('aria-live', 'polite');
-    status.hidden = true;
-
-    island.append(previewPane, sourcePane, status);
-    mermaidPreview = { canvas, status };
-  } else {
-    island.append(textarea, error);
   }
   element.append(island);
 
@@ -611,9 +387,15 @@ function beginBlockEditor(blockId: string, source: string): void {
   };
   _activeBlockEditor = editor;
   if (mermaidPreview) {
-    startMermaidDraftPreview(
-      island, mermaidPreview.canvas, mermaidPreview.status, textarea, source,
-    );
+    startMermaidDraftPreview({
+      island,
+      canvas: mermaidPreview.canvas,
+      status: mermaidPreview.status,
+      textarea,
+      initialSource: source,
+      mermaidQueue,
+      signal: lifecycleController.signal,
+    });
   }
   const updateDraft = () => postToHost({
     type: 'edit-draft',
@@ -723,72 +505,6 @@ function beginBlockEditor(blockId: string, source: string): void {
   }
 }
 
-const MERMAID_DRAFT_DEBOUNCE_MS = 150;
-
-/** Extracts the diagram source from the fenced block markdown in the editor. */
-function mermaidDraftSource(markdown: string): string {
-  const fenced = markdown.match(/^```[^\n]*\n([\s\S]*?)```/);
-  return fenced ? fenced[1].replace(/\n+$/, '') : markdown;
-}
-
-/**
- * Live preview for the Mermaid split editor. Renders bypass the document
- * FIFO queue; a generation counter plus the canvas's connectedness discard
- * stale results, and the last successful SVG stays visible on errors.
- */
-function startMermaidDraftPreview(
-  island: HTMLElement,
-  canvas: HTMLElement,
-  status: HTMLElement,
-  textarea: HTMLTextAreaElement,
-  initialSource: string,
-): void {
-  let generation = 0;
-  let timer: number | undefined;
-  let composing = false;
-
-  // The dock height must be a px value: percentages inside padding resolve
-  // against width, not height. The island height is locked for the session.
-  const dockHeight = Math.min(260, Math.max(120, Math.round(island.clientHeight * 0.4)));
-  island.style.setProperty('--preview-dock-height', `${dockHeight}px`);
-
-  const render = async (markdown: string): Promise<void> => {
-    const gen = ++generation;
-    try {
-      const { svg } = await mermaidQueue.renderSource(mermaidDraftSource(markdown));
-      if (gen !== generation || !canvas.isConnected) return;
-      canvas.innerHTML = svg;
-      status.textContent = '';
-      status.hidden = true;
-    } catch (error) {
-      if (gen !== generation || !canvas.isConnected) return;
-      // Keep the previous SVG; report the parse/render error in the strip.
-      status.textContent = `Mermaid error: ${error instanceof Error ? error.message : String(error)}`;
-      status.hidden = false;
-    }
-  };
-  const schedule = (): void => {
-    if (timer !== undefined) window.clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      timer = undefined;
-      void render(textarea.value);
-    }, MERMAID_DRAFT_DEBOUNCE_MS);
-  };
-
-  textarea.addEventListener('input', () => {
-    if (!composing) schedule();
-  }, { signal: lifecycleController.signal });
-  textarea.addEventListener('compositionstart', () => {
-    composing = true;
-  }, { signal: lifecycleController.signal });
-  textarea.addEventListener('compositionend', () => {
-    composing = false;
-    schedule();
-  }, { signal: lifecycleController.signal });
-
-  void render(initialSource);
-}
-
 function finishBlockEditor(blockId: string, outcome: 'saved' | 'discarded'): void {
   const editor = _activeBlockEditor;
   if (!editor || editor.blockId !== blockId) return;
@@ -874,7 +590,6 @@ function showBlockEditError(blockId: string, message: string): void {
   }
 }
 
-
 function handleInit(payload: InitPayload): void {
   _currentGeneration = payload.generation;
   // Kick off the Mermaid module import before anything else so it overlaps
@@ -911,7 +626,6 @@ function handleInit(payload: InitPayload): void {
   mermaidQueue.attach(root);
   insertEditor.syncEmptyEditor();
 }
-
 
 function handlePatch(payload: PatchPayload): void {
   // Diagnostics-only captures; the LAB constant folds these away in
@@ -1045,7 +759,6 @@ function handleDiagnostic(payload: DiagnosticPayload): void {
     Instrumentation.emit('ack-record', payload.ms, payload.extra);
   }
 }
-
 
 function scrollToLine(payload: ScrollPayload): void {
   const { line } = payload;

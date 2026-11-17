@@ -11,6 +11,7 @@ import * as path from 'path';
 import { DocumentSession } from './documentSession.js';
 import type { UpdateTimings } from './documentSession.js';
 import { detectReadonly } from './readonlyState.js';
+import { logDiagnostics, logEditMode, logEditSave } from './diagnosticsLogger.js';
 import { escAttr, slugifyHeading, wrapBlock } from '../core/blockParser.js';
 import {
   detectLineEnding,
@@ -30,7 +31,9 @@ import type {
   HostToWebview,
   WebviewToHost,
   BlockPatch,
+  DiagnosticPayload,
   InitPayload,
+  PatchAppliedPayload,
   WebviewCleanupSnapshot,
 } from '../core/renderModel.js';
 
@@ -95,6 +98,22 @@ interface PendingDraftRequest extends PendingResponse<string> {
   blockId: string;
 }
 
+interface PostRequestOptions<T, P extends PendingResponse<T>> {
+  panel: vscode.WebviewPanel;
+  requests: Map<string, P>;
+  createEntry: (
+    requestId: string,
+    resolve: (value: T) => void,
+    reject: (error: Error) => void,
+    timer: ReturnType<typeof setTimeout>,
+  ) => P;
+  message: (requestId: string) => HostToWebview;
+  timeoutMs: number;
+  timeoutMessage: string;
+  postFailureMessage: string;
+  logLabel?: string;
+}
+
 export class PreviewProvider implements vscode.CustomTextEditorProvider {
   static readonly VIEW_TYPE = 'markdownSourcePreview.preview';
   private readonly _editModeStatus: vscode.StatusBarItem;
@@ -143,7 +162,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
   async toggleEditMode(): Promise<void> {
     const startedAt = performance.now();
     const panel = this._activePanel;
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_TOGGLE] panel=${Boolean(panel)} state=${Boolean(panel && this._editStates.get(panel))}`);
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_TOGGLE] panel=${Boolean(panel)} state=${Boolean(panel && this._editStates.get(panel))}`);
     if (!panel) return;
     const state = this._editStates.get(panel);
     if (!state) return;
@@ -160,11 +179,11 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
       state.mode = 'edit';
       this._postEditMode(panel, state);
       this._updateEditModeStatus();
-      this._logEditMode('edit', performance.now() - startedAt);
+      logEditMode('edit', performance.now() - startedAt);
       return;
     }
     const exited = await this._exitEditMode(panel, state);
-    if (exited) this._logEditMode('read', performance.now() - startedAt);
+    if (exited) logEditMode('read', performance.now() - startedAt);
   }
 
   /**
@@ -200,7 +219,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
       return;
     }
 
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_MERMAID_GUI] ${JSON.stringify({
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_MERMAID_GUI] ${JSON.stringify({
       blockId: block.id,
       sourceStart: block.sourceStart,
       sourceEnd: block.sourceEnd,
@@ -227,7 +246,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     const state = panel && this._editStates.get(panel);
     if (!panel || !state || state.mode === 'read') return;
     const exited = await this._exitEditMode(panel, state);
-    if (exited) this._logEditMode('read', performance.now() - startedAt);
+    if (exited) logEditMode('read', performance.now() - startedAt);
   }
 
   async resolveCustomTextEditor(
@@ -253,7 +272,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     documentSessions.add(session);
     this._sessions.set(documentUri, documentSessions);
     this._panels.set(webviewPanel, session);
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_SESSION_CREATED] ${JSON.stringify({
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_SESSION_CREATED] ${JSON.stringify({
       uri: documentUri,
       activeSessions: documentSessions.size,
     })}`);
@@ -303,7 +322,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
         const line = scrollSyncState.pendingSourceLine;
         if (line === undefined || !webviewPanel.visible) return;
         const token = crypto.randomUUID();
-        this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_SCROLL] source token=${token} line=${line}`);
+        logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_SCROLL] source token=${token} line=${line}`);
         webviewPanel.webview.postMessage({
           type: 'scroll',
           payload: { line, origin: 'source', token },
@@ -327,7 +346,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
           change.rangeOffset < activeEdit.endOffset
           && change.rangeOffset + change.rangeLength > activeEdit.startOffset);
         if (affectsActiveBlock) {
-          this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_EXTERNAL] blockId=${activeEdit.blockId} affectsTarget=true`);
+          logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_EXTERNAL] blockId=${activeEdit.blockId} affectsTarget=true`);
           void webviewPanel.webview.postMessage({
             type: 'edit-error',
             payload: {
@@ -404,7 +423,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
         request => request.panel === webviewPanel,
         'Preview panel was disposed before the edit draft was received',
       );
-      this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_HOST_DISPOSED] ${JSON.stringify({
+      logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_HOST_DISPOSED] ${JSON.stringify({
         uri: documentUri,
         pendingAcks,
         sessionRemoved: !currentSessions?.has(session),
@@ -421,17 +440,16 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     const session = this._panels.get(panel);
     if (!session) throw new Error('Visible Preview panel has no active document session');
 
-    await this._postRequest<WebviewCleanupSnapshot, PendingDisposeRequest>(
+    await this._postRequest<WebviewCleanupSnapshot, PendingDisposeRequest>({
       panel,
-      this._pendingDisposeRequests,
-      (_requestId, resolve, reject, timer) => ({ session, resolve, reject, timer }),
-      requestId => ({ type: 'prepare-dispose', payload: { requestId } }),
-      5_000,
-      'Timed out waiting for Webview dispose-prepared response',
-      'Could not send prepare-dispose request to the Webview',
-    );
+      requests: this._pendingDisposeRequests,
+      createEntry: (_requestId, resolve, reject, timer) => ({ session, resolve, reject, timer }),
+      message: requestId => ({ type: 'prepare-dispose', payload: { requestId } }),
+      timeoutMs: 5_000,
+      timeoutMessage: 'Timed out waiting for Webview dispose-prepared response',
+      postFailureMessage: 'Could not send prepare-dispose request to the Webview',
+    });
   }
-
 
   private _onWebviewMessage(
     msg: WebviewToHost,
@@ -442,7 +460,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
   ): void {
     switch (msg.type) {
       case 'ready': {
-        this._logDiagnostics('[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_READY]');
+        logDiagnostics('[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_READY]');
         // The webview startup handshake guarantees the init listener is ready.
         panel.webview.postMessage({ type: 'init', payload: initPayload } satisfies HostToWebview);
         const editState = this._editStates.get(panel);
@@ -474,7 +492,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
         const edit = this._editStates.get(panel)?.activeEdit;
         if (edit?.blockId === msg.payload.blockId) {
           edit.draft = msg.payload.markdown;
-          this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_DRAFT] blockId=${edit.blockId} requestId=${msg.payload.requestId ?? 'input'} length=${msg.payload.markdown.length}`);
+          logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_DRAFT] blockId=${edit.blockId} requestId=${msg.payload.requestId ?? 'input'} length=${msg.payload.markdown.length}`);
           if (msg.payload.requestId) {
             const pending = this._pendingDraftRequests.get(msg.payload.requestId);
             if (pending?.panel === panel && pending.blockId === edit.blockId) {
@@ -510,9 +528,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
         break;
       }
       case 'diagnostic': {
-        if (!__MARKDOWN_SOURCE_PREVIEW_LAB__) break;
-        const { event, ms, extra } = msg.payload;
-        console.log(`[MARKDOWN_SOURCE_PREVIEW_PERF] webview event=${event} ms=${ms.toFixed(1)}`, extra ?? '');
+        this._handleWebviewDiagnostic(msg.payload);
         break;
       }
       case 'open-link': {
@@ -534,7 +550,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
           break;
         }
         if (scrollSyncState.receivedPreviewTokens.has(token)) {
-          this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_SCROLL] duplicate token=${token}`);
+          logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_SCROLL] duplicate token=${token}`);
           break;
         }
         scrollSyncState.receivedPreviewTokens.add(token);
@@ -548,7 +564,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
         if (!editor || !Number.isInteger(line) || line < 0) break;
 
         const targetLine = Math.min(line, session.document.lineCount - 1);
-        this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_SCROLL] accepted token=${token} line=${targetLine}`);
+        logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_SCROLL] accepted token=${token} line=${targetLine}`);
         scrollSyncState.suppressSourceEchoUntil = Date.now() + 500;
         clearTimeout(scrollSyncState.suppressionTimer);
         scrollSyncState.suppressionTimer = setTimeout(() => {
@@ -569,7 +585,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
         if (!pending || pending.session !== session) break;
         clearTimeout(pending.timer);
         this._pendingDisposeRequests.delete(requestId);
-        this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_PREPARED] ${JSON.stringify({
+        logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_PREPARED] ${JSON.stringify({
           requestId,
           uri: session.document.uri.toString(),
           cleanup,
@@ -578,76 +594,90 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
         break;
       }
       case 'webview-disposed-best-effort': {
-        this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_POST_CLOSE_ACK] ${JSON.stringify({
+        logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_POST_CLOSE_ACK] ${JSON.stringify({
           uri: session.document.uri.toString(),
           cleanup: msg.payload.cleanup,
         })}`);
         break;
       }
       case 'patch-applied': {
-        if (!__MARKDOWN_SOURCE_PREVIEW_LAB__) break;
-        const gen = msg.payload.generation;
-        const sessionPatches = this._pendingPatches.get(session);
-        const pending = sessionPatches?.get(gen);
-        if (!sessionPatches || !pending) {
-          console.warn(`[MARKDOWN_SOURCE_PREVIEW_PERF] patch-applied without pending patch gen=${gen}`);
-          // Ignore orphan acks from older generations
-          break;
-        }
-
-        const acknowledgedIds = [...msg.payload.blockIds].sort();
-        const expectedIds = [...pending.blockIds].sort();
-        if (acknowledgedIds.length !== expectedIds.length
-          || acknowledgedIds.some((id, index) => id !== expectedIds[index])) {
-          console.error(`[MARKDOWN_SOURCE_PREVIEW_PERF] patch-ack correlation mismatch gen=${gen} expected=${expectedIds.join(',')} actual=${acknowledgedIds.join(',')}`);
-          sessionPatches.delete(gen);
-          break;
-        }
-        sessionPatches.delete(gen);
-
-        const diagnostics = msg.payload.diagnostics;
-        if (!diagnostics) break;
-        const patchAckMs = +(performance.now() - pending.sentAt).toFixed(1);
-        const hostAckReceivedEpochMs = Date.now();
-        const domApplyMs = +diagnostics.domApplyMs.toFixed(1);
-        const hostToWebviewReceiveMs = diagnostics.webviewReceivedEpochMs - pending.hostPatchSentEpochMs;
-        const webviewToHostAckMs = hostAckReceivedEpochMs - diagnostics.ackSentEpochMs;
-
-        console.log(
-          `[MARKDOWN_SOURCE_PREVIEW_PERF] patch-ack gen=${gen}` +
-          ` hostPrepareMs=${pending.timings.hostPrepareMs}` +
-          ` patchAckMs=${patchAckMs}` +
-          ` domApplyMs=${domApplyMs}` +
-          ` blocks=${msg.payload.blockIds.length}` +
-          ` bytes=${pending.timings.messageBytes}`,
-        );
-
-        // Expose the ack on a window global so diagnostics can read it
-        // via frame.evaluate(() => window.__MARKDOWN_SOURCE_PREVIEW_LAST_ACK__).
-        panel.webview.postMessage({
-          type: 'diagnostic',
-          payload: {
-            event: 'ack-record',
-            ms: patchAckMs,
-            extra: {
-              ...pending.timings,
-              ...diagnostics,
-              generation: gen,
-              patchAckMs,
-              domApplyMs,
-              blockIds: pending.blockIds,
-              hostChangeReceivedEpochMs: pending.hostChangeReceivedEpochMs,
-              debounceMs: pending.debounceMs,
-              hostPatchSentEpochMs: pending.hostPatchSentEpochMs,
-              hostAckReceivedEpochMs,
-              hostToWebviewReceiveMs,
-              webviewToHostAckMs,
-            },
-          },
-        } satisfies HostToWebview);
+        this._handlePatchApplied(panel, session, msg.payload);
         break;
       }
     }
+  }
+
+  private _handleWebviewDiagnostic(payload: DiagnosticPayload): void {
+    if (!__MARKDOWN_SOURCE_PREVIEW_LAB__) return;
+    const { event, ms, extra } = payload;
+    console.log(`[MARKDOWN_SOURCE_PREVIEW_PERF] webview event=${event} ms=${ms.toFixed(1)}`, extra ?? '');
+  }
+
+  private _handlePatchApplied(
+    panel: vscode.WebviewPanel,
+    session: DocumentSession,
+    payload: PatchAppliedPayload,
+  ): void {
+    if (!__MARKDOWN_SOURCE_PREVIEW_LAB__) return;
+    const gen = payload.generation;
+    const sessionPatches = this._pendingPatches.get(session);
+    const pending = sessionPatches?.get(gen);
+    if (!sessionPatches || !pending) {
+      console.warn(`[MARKDOWN_SOURCE_PREVIEW_PERF] patch-applied without pending patch gen=${gen}`);
+      // Ignore orphan acks from older generations
+      return;
+    }
+
+    const acknowledgedIds = [...payload.blockIds].sort();
+    const expectedIds = [...pending.blockIds].sort();
+    if (acknowledgedIds.length !== expectedIds.length
+      || acknowledgedIds.some((id, index) => id !== expectedIds[index])) {
+      console.error(`[MARKDOWN_SOURCE_PREVIEW_PERF] patch-ack correlation mismatch gen=${gen} expected=${expectedIds.join(',')} actual=${acknowledgedIds.join(',')}`);
+      sessionPatches.delete(gen);
+      return;
+    }
+    sessionPatches.delete(gen);
+
+    const diagnostics = payload.diagnostics;
+    if (!diagnostics) return;
+    const patchAckMs = +(performance.now() - pending.sentAt).toFixed(1);
+    const hostAckReceivedEpochMs = Date.now();
+    const domApplyMs = +diagnostics.domApplyMs.toFixed(1);
+    const hostToWebviewReceiveMs = diagnostics.webviewReceivedEpochMs - pending.hostPatchSentEpochMs;
+    const webviewToHostAckMs = hostAckReceivedEpochMs - diagnostics.ackSentEpochMs;
+
+    console.log(
+      `[MARKDOWN_SOURCE_PREVIEW_PERF] patch-ack gen=${gen}` +
+      ` hostPrepareMs=${pending.timings.hostPrepareMs}` +
+      ` patchAckMs=${patchAckMs}` +
+      ` domApplyMs=${domApplyMs}` +
+      ` blocks=${payload.blockIds.length}` +
+      ` bytes=${pending.timings.messageBytes}`,
+    );
+
+    // Expose the ack on a window global so diagnostics can read it
+    // via frame.evaluate(() => window.__MARKDOWN_SOURCE_PREVIEW_LAST_ACK__).
+    panel.webview.postMessage({
+      type: 'diagnostic',
+      payload: {
+        event: 'ack-record',
+        ms: patchAckMs,
+        extra: {
+          ...pending.timings,
+          ...diagnostics,
+          generation: gen,
+          patchAckMs,
+          domApplyMs,
+          blockIds: pending.blockIds,
+          hostChangeReceivedEpochMs: pending.hostChangeReceivedEpochMs,
+          debounceMs: pending.debounceMs,
+          hostPatchSentEpochMs: pending.hostPatchSentEpochMs,
+          hostAckReceivedEpochMs,
+          hostToWebviewReceiveMs,
+          webviewToHostAckMs,
+        },
+      },
+    } satisfies HostToWebview);
   }
 
   private _resourceRoots(document: vscode.TextDocument): vscode.Uri[] {
@@ -775,7 +805,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
 
     if (activeEdit) {
       const dirty = activeEdit.draft !== activeEdit.editorSource;
-      this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_EXIT] blockId=${activeEdit.blockId} dirty=${dirty}`);
+      logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_EXIT] blockId=${activeEdit.blockId} dirty=${dirty}`);
       if (dirty) {
         // Edit → read auto-saves without a confirmation dialog. Keep edit
         // mode only on failure; _commitBlockEdit shows the warning. A blur
@@ -805,11 +835,11 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
 
   private _beginBlockEdit(blockId: string, panel: vscode.WebviewPanel, session: DocumentSession): void {
     const state = this._editStates.get(panel);
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_BEGIN_REQ] blockId=${blockId} mode=${state?.mode} readonly=${state?.readonly} active=${Boolean(state?.activeEdit)}`);
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_BEGIN_REQ] blockId=${blockId} mode=${state?.mode} readonly=${state?.readonly} active=${Boolean(state?.activeEdit)}`);
     if (!state || state.readonly || state.mode !== 'edit' || state.activeEdit) return;
     const block = session.findBlock(blockId);
     if (!block || !isEditableBlockKind(block.kind)) {
-      this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_BEGIN_REJECT] blockId=${blockId} found=${Boolean(block)} kind=${block?.kind}`);
+      logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_BEGIN_REJECT] blockId=${blockId} found=${Boolean(block)} kind=${block?.kind}`);
       panel.webview.postMessage({
         type: 'edit-error',
         payload: { blockId, message: 'このブロックは編集できません。' },
@@ -834,7 +864,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
       externalChange: false,
     };
     const activeEdit = state.activeEdit;
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_BEGIN] ${JSON.stringify({
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_BEGIN] ${JSON.stringify({
       blockId,
       version: document.version,
       sourceStart: block.sourceStart,
@@ -911,7 +941,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
 
     if (markdown === activeEdit.editorSource) {
       this._finishBlockEdit(panel, state, 'saved');
-      this._logEditSave({
+      logEditSave({
         activeEdit,
         range,
         replacement: activeEdit.originalSource,
@@ -974,7 +1004,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
 
     const afterText = document.getText();
     this._finishBlockEdit(panel, state, 'saved');
-    this._logEditSave({
+    logEditSave({
       activeEdit,
       range,
       replacement,
@@ -1000,7 +1030,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     session: DocumentSession,
   ): Promise<void> {
     const state = this._editStates.get(panel);
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_INSERT_REQ] ${JSON.stringify({
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_INSERT_REQ] ${JSON.stringify({
       mode: state?.mode, readonly: state?.readonly,
       beforeBlockId: payload.beforeBlockId, afterBlockId: payload.afterBlockId,
       markdownLength: payload.markdown.length,
@@ -1018,7 +1048,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     const after = payload.afterBlockId !== undefined
       ? parsed.blocks.find(block => block.id === payload.afterBlockId)
       : undefined;
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_INSERT_ANCHOR] ${JSON.stringify({
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_INSERT_ANCHOR] ${JSON.stringify({
       beforeBlockId: payload.beforeBlockId ?? null,
       afterBlockId: payload.afterBlockId ?? null,
       resolvedBefore: Boolean(before), resolvedAfter: Boolean(after),
@@ -1049,7 +1079,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
       offset = text.length;
     }
 
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_INSERT] ${JSON.stringify({
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_INSERT] ${JSON.stringify({
       beforeBlockId: payload.beforeBlockId ?? null,
       afterBlockId: payload.afterBlockId ?? null,
       resolvedBefore: Boolean(before), resolvedAfter: Boolean(after),
@@ -1062,7 +1092,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     const edit = new vscode.WorkspaceEdit();
     edit.insert(document.uri, document.positionAt(offset), insertion);
     const applied = await vscode.workspace.applyEdit(edit);
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_INSERT_APPLIED] applied=${applied}`);
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_INSERT_APPLIED] applied=${applied}`);
   }
 
   private async _showEditConflict(
@@ -1073,7 +1103,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     const activeEdit = state.activeEdit;
     if (!activeEdit) return;
     const blockId = activeEdit.blockId;
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_CONFLICT] blockId=${blockId}`);
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_CONFLICT] blockId=${blockId}`);
     void panel.webview.postMessage({
       type: 'edit-error',
       payload: { blockId, message: 'このブロックは編集中に外部で変更されました。' },
@@ -1086,7 +1116,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     if (choice !== '外部変更を表示') return;
     this._finishBlockEdit(panel, state, 'discarded');
     this._refreshBlock(panel, session, blockId);
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_CONFLICT_KEEP_SOURCE] blockId=${blockId}`);
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_CONFLICT_KEEP_SOURCE] blockId=${blockId}`);
   }
 
   private _refreshBlock(
@@ -1100,44 +1130,6 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
       type: 'refresh-block',
       payload: { blockId, html: wrapBlock(block) },
     } satisfies HostToWebview);
-  }
-
-  private _logEditSave(entry: {
-    activeEdit: ActiveBlockEdit;
-    range: { startOffset: number; endOffset: number };
-    replacement: string;
-    applyEditMs: number;
-    commitMs: number;
-    documentVersion: number;
-    outsideEqual: boolean;
-    beforeBytes: number;
-    afterBytes: number;
-    noOp: boolean;
-  }): void {
-    const { activeEdit } = entry;
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_SAVE] ${JSON.stringify({
-      blockId: activeEdit.blockId,
-      baseVersion: activeEdit.baseDocumentVersion,
-      documentVersion: entry.documentVersion,
-      startOffset: entry.range.startOffset,
-      endOffset: entry.range.endOffset,
-      baseSourceHash: activeEdit.baseSourceHash,
-      originalBytes: Buffer.byteLength(activeEdit.originalSource, 'utf8'),
-      replacementBytes: Buffer.byteLength(entry.replacement, 'utf8'),
-      beforeBytes: entry.beforeBytes,
-      afterBytes: entry.afterBytes,
-      applyEditMs: +entry.applyEditMs.toFixed(3),
-      commitMs: +entry.commitMs.toFixed(3),
-      outsideRangeEqual: entry.outsideEqual,
-      noOp: entry.noOp,
-    })}`);
-  }
-
-  private _logEditMode(mode: 'read' | 'edit', ms: number): void {
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_MODE] ${JSON.stringify({
-      mode,
-      ms: +ms.toFixed(3),
-    })}`);
   }
 
   private _finishBlockEdit(
@@ -1155,19 +1147,25 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
   }
 
   private _requestEditDraft(panel: vscode.WebviewPanel, edit: ActiveBlockEdit): Promise<string> {
-    return this._postRequest<string, PendingDraftRequest>(
+    return this._postRequest<string, PendingDraftRequest>({
       panel,
-      this._pendingDraftRequests,
-      (_requestId, resolve, reject, timer) => ({ panel, blockId: edit.blockId, resolve, reject, timer }),
-      requestId => ({
+      requests: this._pendingDraftRequests,
+      createEntry: (_requestId, resolve, reject, timer) => ({
+        panel,
+        blockId: edit.blockId,
+        resolve,
+        reject,
+        timer,
+      }),
+      message: requestId => ({
         type: 'query-edit-draft',
         payload: { requestId, blockId: edit.blockId },
       }),
-      10_000,
-      'Timed out waiting for the active Markdown draft',
-      'Could not request the active Markdown draft',
-      '[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_DRAFT_QUERY]',
-    );
+      timeoutMs: 10_000,
+      timeoutMessage: 'Timed out waiting for the active Markdown draft',
+      postFailureMessage: 'Could not request the active Markdown draft',
+      logLabel: '[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_EDIT_DRAFT_QUERY]',
+    });
   }
 
   private _postEditMode(panel: vscode.WebviewPanel, state: PanelEditState): void {
@@ -1186,7 +1184,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
       return;
     }
 
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_MODE] ${JSON.stringify({
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_MODE] ${JSON.stringify({
       mode: state.readonly ? 'readonly' : state.mode,
       readonly: state.readonly,
       visible: panel.visible,
@@ -1217,7 +1215,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
 
   private async _isDocumentReadonly(document: vscode.TextDocument): Promise<boolean> {
     const result = await detectReadonly(document.uri);
-    this._logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_READONLY] ${JSON.stringify({
+    logDiagnostics(`[MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_READONLY] ${JSON.stringify({
       uri: document.uri.toString(),
       scheme: document.uri.scheme,
       readonly: result.readonly,
@@ -1252,7 +1250,6 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     };
     panel.webview.postMessage(patchMsg);
   }
-
 
   private async _handleDocumentChange(
     document: vscode.TextDocument,
@@ -1312,13 +1309,6 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     }
   }
 
-  private _logDiagnostics(message: string): void {
-    if (!__MARKDOWN_SOURCE_PREVIEW_LAB__ || process.env.MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS !== '1') return;
-    console.log(message);
-    const logPath = process.env.MARKDOWN_SOURCE_PREVIEW_DIAGNOSTICS_LOG;
-    if (logPath) fs.appendFileSync(logPath, `${message}\n`, 'utf8');
-  }
-
   private _settlePendingRequest<T extends PendingRequest>(
     requests: Map<string, T>,
     requestId: string,
@@ -1342,20 +1332,18 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
   }
 
   private _postRequest<T, P extends PendingResponse<T>>(
-    panel: vscode.WebviewPanel,
-    requests: Map<string, P>,
-    createEntry: (
-      requestId: string,
-      resolve: (value: T) => void,
-      reject: (error: Error) => void,
-      timer: ReturnType<typeof setTimeout>,
-    ) => P,
-    message: (requestId: string) => HostToWebview,
-    timeoutMs: number,
-    timeoutMessage: string,
-    postFailureMessage: string,
-    logLabel?: string,
+    options: PostRequestOptions<T, P>,
   ): Promise<T> {
+    const {
+      panel,
+      requests,
+      createEntry,
+      message,
+      timeoutMs,
+      timeoutMessage,
+      postFailureMessage,
+      logLabel,
+    } = options;
     const requestId = crypto.randomUUID();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1366,7 +1354,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
       panel.webview.postMessage(message(requestId)).then(
         posted => {
           if (logLabel) {
-            this._logDiagnostics(`${logLabel} requestId=${requestId} posted=${posted}`);
+            logDiagnostics(`${logLabel} requestId=${requestId} posted=${posted}`);
           }
           if (!posted) this._settlePendingRequest(requests, requestId, new Error(postFailureMessage));
         },
@@ -1382,7 +1370,6 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
   private _deletePendingPatches(session: DocumentSession): void {
     this._pendingPatches.delete(session);
   }
-
 
   private _buildWebviewHtml(webview: vscode.Webview, initialHtml: string): string {
     const nonce = crypto.randomBytes(16).toString('hex');
@@ -1425,7 +1412,6 @@ ${initialHtml}
 </body>
 </html>`;
   }
-
 
   private _getConfig() {
     const cfg = vscode.workspace.getConfiguration('markdownSourcePreview');

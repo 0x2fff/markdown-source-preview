@@ -66,7 +66,6 @@ export function slugifyHeading(text: string): string {
   return slug || 'section';
 }
 
-
 function inferKind(token: Token): BlockKind {
   const type: string = token.type;
   if (type === 'heading_open') return 'heading';
@@ -86,7 +85,6 @@ function inferKind(token: Token): BlockKind {
   if (type === 'paragraph_open') return 'paragraph';
   return 'other';
 }
-
 
 const FRONTMATTER_OPEN = /^---[ \t]*\r?$/;
 const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)[ \t]*\r?$/;
@@ -150,7 +148,6 @@ function renderFrontmatterHtml(bodyLines: string[]): string {
   const pre = body ? `<pre class="markdown-source-preview-frontmatter__body">${body}</pre>` : '';
   return `<details class="markdown-source-preview-frontmatter"><summary>frontmatter</summary>${pre}</details>`;
 }
-
 
 export interface ParseOptions {
   uri: string;
@@ -280,7 +277,6 @@ export function parseDocument(source: string, opts: ParseOptions): ParsedDocumen
     parseMs,
   };
 }
-
 
 export interface SliceResult {
   /** Blocks included in the initial slice (indexes 0..N-1). */
@@ -458,7 +454,6 @@ export function stabilizeBlockIds(
     return id === block.id ? block : { ...block, id };
   });
 }
-
 
 export interface DiffResult {
   updates: Array<{ block: RenderBlock; prevHash: string }>;

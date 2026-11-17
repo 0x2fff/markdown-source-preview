@@ -41,7 +41,6 @@ export class BlockStore {
       return newEl;
     }
 
-    // new insertion
     const temp = document.createElement('template');
     temp.innerHTML = html;
     const newEl = temp.content.firstElementChild as HTMLElement | null;
