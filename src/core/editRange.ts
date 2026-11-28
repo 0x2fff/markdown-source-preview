@@ -93,9 +93,9 @@ export function insertionForGap(
  */
 export function replacementForBlock(markdown: string, originalSource: string): string {
   const lineEnding = detectLineEnding(originalSource);
-  const originalEnding = /(?:\r\n|\n|\r)+$/.exec(originalSource)?.[0] ?? '';
+  const originalEnding = /[\r\n]+$/.exec(originalSource)?.[0] ?? '';
   let replacement = markdown.replace(/\r\n|\r|\n/g, lineEnding);
-  if (originalEnding && !/(?:\r\n|\n|\r)$/.test(replacement)) {
+  if (originalEnding && !/[\r\n]$/.test(replacement)) {
     // Block ranges may include the following blank lines (e.g. lists).
     // Restore the original trailing separator run verbatim; appending a
     // single newline would collapse the blank line and merge blocks.

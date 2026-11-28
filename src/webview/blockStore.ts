@@ -1,3 +1,5 @@
+import DOMPurify from 'dompurify';
+
 export class BlockStore {
   private readonly _idToEl = new Map<string, HTMLElement>();
 
@@ -29,9 +31,12 @@ export class BlockStore {
     generation?: number,
     contentHash?: string,
   ): HTMLElement | null {
+    // Block HTML originates from the extension host; sanitize before any
+    // DOM insertion so untrusted markup cannot reach the webview.
+    const safeHtml = DOMPurify.sanitize(html);
     const existing = this._idToEl.get(blockId);
     if (existing) {
-      existing.outerHTML = html;
+      existing.outerHTML = safeHtml;
       // outerHTML replaces the element, so it must be re-fetched
       const newEl = this._root.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(blockId)}"]`);
       if (newEl) {
@@ -42,7 +47,7 @@ export class BlockStore {
     }
 
     const temp = document.createElement('template');
-    temp.innerHTML = html;
+    temp.innerHTML = safeHtml;
     const newEl = temp.content.firstElementChild as HTMLElement | null;
     if (!newEl) return null;
 
