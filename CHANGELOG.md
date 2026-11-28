@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 - Add `markdownSourcePreview.escapeKeyAction`: Escape now commits the
   draft and closes the editor by default (`"save"`); set it to
   `"discard"` to restore the previous revert-on-Escape behavior
+- Edit-island highlighting now auto-detects the language for blocks
+  without a language tag, matching the preview's fallback
+- Sanitize block HTML with DOMPurify before DOM insertion and bump
+  dependencies to resolve open Dependabot/CodeQL alerts
 
 ## 0.2.0
 
