@@ -89,7 +89,9 @@ lazy-loaded, works offline). Custom icon packs are not yet supported.
 ## Configuration
 
 See `package.json` `contributes.configuration` for settings such as
-`markdownSourcePreview.initialBlockLimit` and `markdownSourcePreview.debounceMs`.
+`markdownSourcePreview.initialBlockLimit`, `markdownSourcePreview.debounceMs`,
+and `markdownSourcePreview.escapeKeyAction` (whether Escape commits or
+discards an in-progress block edit; changes apply when the preview reloads).
 
 ## Security
 

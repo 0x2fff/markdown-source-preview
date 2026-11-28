@@ -13,6 +13,15 @@ const IS_MAC = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform
 // editing.
 const NATIVE_EDIT_KEYS = new Set(['a', 'c', 'v', 'x', 'z', 'y']);
 
+/**
+ * Whether Escape commits the draft instead of discarding it. Driven by the
+ * `markdownSourcePreview.escapeKeyAction` setting, injected into the webview
+ * HTML as a body data attribute when the panel is created.
+ */
+export function escapeKeySaves(): boolean {
+  return document.body.dataset.escapeKeyAction !== 'discard';
+}
+
 function dispatchInput(textarea: HTMLTextAreaElement, inputType: string, data?: string): void {
   textarea.dispatchEvent(new InputEvent('input', {
     bubbles: true,

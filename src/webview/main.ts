@@ -6,7 +6,7 @@ import { disposeInstrumentation, Instrumentation, isInstrumentationDisposed } fr
 import { editMetrics } from './editMetrics.js';
 import { editSave } from './editSaveController.js';
 import { InsertEditorController } from './insertEditorController.js';
-import { handleTextareaShortcut } from './textareaShortcuts.js';
+import { escapeKeySaves, handleTextareaShortcut } from './textareaShortcuts.js';
 import { isEditableBlockKind } from '../core/renderModel.js';
 import {
   CodeEditorHighlight,
@@ -432,7 +432,8 @@ function beginBlockEditor(blockId: string, source: string): void {
       return;
     }
     if (shortcut === 'cancel') {
-      cancel();
+      if (escapeKeySaves()) editor.commit();
+      else cancel();
       return;
     }
     if (event.key === 'Tab'

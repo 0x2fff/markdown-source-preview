@@ -287,7 +287,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     };
 
     const initPayload = session.buildInitPayload(0);
-    webviewPanel.webview.html = this._buildWebviewHtml(webviewPanel.webview, initPayload.initialHtml);
+    webviewPanel.webview.html = this._buildWebviewHtml(webviewPanel.webview, initPayload.initialHtml, config.escapeKeyAction);
 
     const scrollSyncState: ScrollSyncState = { receivedPreviewTokens: new Set() };
 
@@ -1371,7 +1371,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
     this._pendingPatches.delete(session);
   }
 
-  private _buildWebviewHtml(webview: vscode.Webview, initialHtml: string): string {
+  private _buildWebviewHtml(webview: vscode.Webview, initialHtml: string, escapeKeyAction: 'save' | 'discard'): string {
     const nonce = crypto.randomBytes(16).toString('hex');
 
     const scriptUri = webview.asWebviewUri(
@@ -1403,7 +1403,7 @@ export class PreviewProvider implements vscode.CustomTextEditorProvider {
   <link rel="stylesheet" href="${escAttr(katexStyleUri.toString())}">
   <title>Markdown Source Preview</title>
 </head>
-<body>
+<body data-escape-key-action="${escAttr(escapeKeyAction)}">
   <!-- MARKDOWN_SOURCE_PREVIEW_PERF marker: initial HTML injected by extension host -->
   <div id="markdown-source-preview-root" class="markdown-body">
 ${initialHtml}
@@ -1419,6 +1419,7 @@ ${initialHtml}
       initialBlockLimit: cfg.get<number>('initialBlockLimit', 40),
       initialHtmlCharLimit: cfg.get<number>('initialHtmlCharLimit', 98304),
       debounceMs: cfg.get<number>('debounceMs', 16),
+      escapeKeyAction: cfg.get<'save' | 'discard'>('escapeKeyAction', 'save'),
     };
   }
 }

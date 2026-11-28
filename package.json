@@ -104,6 +104,19 @@
           "type": "number",
           "default": 16,
           "description": "Debounce delay in milliseconds for document edits (0 for immediate)"
+        },
+        "markdownSourcePreview.escapeKeyAction": {
+          "type": "string",
+          "enum": [
+            "save",
+            "discard"
+          ],
+          "enumDescriptions": [
+            "Commit the draft and close the editor, like Cmd/Ctrl+S",
+            "Discard the draft and restore the rendered block"
+          ],
+          "default": "save",
+          "description": "Action when pressing Escape inside a Markdown edit island"
         }
       }
     }

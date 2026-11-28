@@ -1,6 +1,6 @@
 import type { BlockStore } from './blockStore.js';
 import type { WebviewToHost } from '../core/renderModel.js';
-import { handleTextareaShortcut } from './textareaShortcuts.js';
+import { escapeKeySaves, handleTextareaShortcut } from './textareaShortcuts.js';
 
 type EditMode = 'read' | 'edit' | 'readonly';
 
@@ -202,7 +202,7 @@ export class InsertEditorController {
         return;
       }
       if (shortcut === 'cancel') {
-        this.commit(false);
+        this.commit(escapeKeySaves());
       }
     }, { capture: true });
     textarea.addEventListener('blur', () => this.commit(true));

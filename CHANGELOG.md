@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add `markdownSourcePreview.escapeKeyAction`: Escape now commits the
+  draft and closes the editor by default (`"save"`); set it to
+  `"discard"` to restore the previous revert-on-Escape behavior
+
 ## 0.2.0
 
 - Render TeX math with KaTeX, matching VS Code's built-in Markdown
