@@ -6,12 +6,15 @@
  * - highlight.js/lib/common is lazy-imported, off the first-paint path
  * - re-renders are debounced per input
  * - falls back to plain text above 100,000 characters
- * - never uses highlightAuto (too costly on large inputs)
+ * - blocks without a language tag use highlightAuto (matching the
+ *   preview's highlightElement fallback), capped at 20,000 characters
+ *   because auto-detection scans every registered language
  */
 
 import { loadHljs } from './highlightLoader.js';
 
 const MAX_LIVE_HIGHLIGHT_CHARS = 100_000;
+const AUTO_HIGHLIGHT_MAX_CHARS = 20_000;
 const LARGE_SOURCE_THRESHOLD = 50_000;
 const DEBOUNCE_MS = 50;
 const LARGE_DEBOUNCE_MS = 100;
@@ -118,31 +121,40 @@ export class CodeEditorHighlight {
 
   private async _render(source: string): Promise<string> {
     const lang = this._language;
-    if (!lang) return escapeHtml(source);
-    const hljs = await loadHljs();
-    if (!hljs.getLanguage(lang)) return escapeHtml(source);
-
     const lines = source.split('\n');
     const isFence = lines.length >= 1
       && /^[ \t]*(`{3,}|~{3,})/.test(lines[0]);
-    if (!isFence) {
-      return hljs.highlight(source, { language: lang, ignoreIllegals: true }).value;
-    }
 
     // Fence lines are excluded from highlighting to preserve line
     // alignment: escape the opener, highlight only the body, escape
     // from the closer onward.
-    const closing = findClosingFence(lines);
-    const bodyEnd = closing < 0 ? lines.length : closing;
-    const body = lines.slice(1, bodyEnd).join('\n');
-    const highlighted = hljs.highlight(body, {
-      language: lang,
-      ignoreIllegals: true,
-    }).value;
-    const head = `${escapeHtml(lines[0])}\n`;
-    const tail = closing < 0
-      ? ''
-      : `\n${lines.slice(closing).map(escapeHtml).join('\n')}`;
-    return head + highlighted + tail;
+    const closing = isFence ? findClosingFence(lines) : -1;
+    const body = isFence
+      ? lines.slice(1, closing < 0 ? lines.length : closing).join('\n')
+      : source;
+    const wrap = (highlighted: string): string => {
+      if (!isFence) return highlighted;
+      const head = `${escapeHtml(lines[0])}\n`;
+      const tail = closing < 0
+        ? ''
+        : `\n${lines.slice(closing).map(escapeHtml).join('\n')}`;
+      return head + highlighted + tail;
+    };
+
+    if (!lang) {
+      // No language tag: mirror the preview, which falls back to
+      // highlightAuto via highlightElement. Capped because auto-detection
+      // runs every registered language per update.
+      if (body.length > AUTO_HIGHLIGHT_MAX_CHARS) return escapeHtml(source);
+      const hljs = await loadHljs();
+      return wrap(hljs.highlightAuto(body).value);
+    }
+
+    const hljs = await loadHljs();
+    if (!hljs.getLanguage(lang)) return escapeHtml(source);
+    if (isFence) {
+      return wrap(hljs.highlight(body, { language: lang, ignoreIllegals: true }).value);
+    }
+    return hljs.highlight(source, { language: lang, ignoreIllegals: true }).value;
   }
 }

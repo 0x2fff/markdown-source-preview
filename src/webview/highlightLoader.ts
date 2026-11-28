@@ -7,6 +7,7 @@ export interface HighlightApi {
     code: string,
     options: { language: string; ignoreIllegals: boolean },
   ): { value: string };
+  highlightAuto(code: string): { value: string };
 }
 
 let _hljsPromise: Promise<HighlightApi> | null = null;
