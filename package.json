@@ -136,7 +136,7 @@
     "build:diagnostics": "npm run clean && npm run build:lab:ext && npm run build:lab:webview && npm run build:katex-assets"
   },
   "dependencies": {
-    "@iconify-json/logos": "^1.2.20",
+    "@iconify-json/logos": "^1.2.21",
     "@vscode/markdown-it-katex": "^1.1.2",
     "dompurify": "^3.4.18",
     "highlight.js": "^11.11.1",
