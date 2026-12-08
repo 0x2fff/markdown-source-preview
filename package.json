@@ -143,7 +143,7 @@
     "katex": "^0.18.2",
     "markdown-it": "^15.0.3",
     "markdown-it-task-lists": "^2.1.1",
-    "mermaid": "^12.3.0"
+    "mermaid": "^12.4.1"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.1.2",
