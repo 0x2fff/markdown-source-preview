@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2
+
+- Bump runtime and development dependencies (minimatch, dompurify,
+  mermaid, @iconify-json/logos, @types/node, @vscode/vsce) and CI actions
+  (codeql-action, dependency-review-action) to resolve all open
+  Dependabot alerts
+
 ## 0.2.1
 
 - Add `markdownSourcePreview.escapeKeyAction`: Escape now commits the
