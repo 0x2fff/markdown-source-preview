@@ -138,7 +138,7 @@
   "dependencies": {
     "@iconify-json/logos": "^1.2.21",
     "@vscode/markdown-it-katex": "^1.1.2",
-    "dompurify": "^3.5.1",
+    "dompurify": "^3.5.2",
     "highlight.js": "^11.13.0",
     "katex": "^0.18.2",
     "markdown-it": "^15.2.1",
