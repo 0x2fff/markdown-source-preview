@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3
+
+- Bump runtime dependencies: mermaid 13, markdown-it 15.2, highlight.js
+  11.13, dompurify 3.5.2
+- Bump development dependencies: typescript 7.1, @vscode/vsce,
+  minimatch (resolves Dependabot alert)
+
 ## 0.2.2
 
 - Bump runtime and development dependencies (minimatch, dompurify,
